@@ -190,6 +190,7 @@ def run_pipeline(
     random_state=42,
     epochs=20,
     batch_size=32,
+    xgb_params=None,
 ):
     pipeline = DefaultModelPipeline(
         model_path=model_path,
@@ -199,8 +200,72 @@ def run_pipeline(
         epochs=epochs,
         batch_size=batch_size,
     )
+
+    if model_type == "xgboost" and xgb_params is not None:
+        pipeline.xgb_params = xgb_params
+
     pipeline.fit_and_score(csv_path=csv_path, test_size=test_size)
     return pipeline
+
+
+def sweep_xgboost(
+    csv_path="train.csv",
+    scored_path="train_scored.csv",
+    test_size=0.2,
+    random_state=42,
+):
+    best = None
+    best_auc = 0.0
+
+    grid = [
+        {"max_depth": 3, "learning_rate": 0.05, "n_estimators": 150},
+        {"max_depth": 4, "learning_rate": 0.08, "n_estimators": 200},
+        {"max_depth": 5, "learning_rate": 0.02, "n_estimators": 300},
+    ]
+
+    for params in grid:
+        print("\n--- XGBoost params:", params)
+        pipeline = DefaultModelPipeline(
+            model_path="xgb_model.pkl",
+            scored_path=scored_path,
+            random_state=random_state,
+            model_type="xgboost",
+        )
+        pipeline.xgb_params = params
+
+        # monkey patch the params into train
+        orig_train = pipeline.train
+
+        def train_with_params(X_train, y_train):
+            pipeline.model = XGBClassifier(
+                max_depth=params["max_depth"],
+                learning_rate=params["learning_rate"],
+                subsample=0.9,
+                colsample_bytree=0.9,
+                n_estimators=params["n_estimators"],
+                objective="binary:logistic",
+                eval_metric="auc",
+                use_label_encoder=False,
+                random_state=pipeline.random_state,
+            )
+            pipeline.model.fit(X_train, y_train)
+            return pipeline.model
+
+        pipeline.train = train_with_params
+        pipeline.fit_and_score(csv_path=csv_path, test_size=test_size)
+
+        # evaluate on validation to pick best
+        X, y, _ = pipeline.load_data(csv_path)
+        X_proc = pipeline.preprocess(X)
+        _, X_valid, _, y_valid = pipeline.split(X_proc, y, test_size=test_size)
+        auc = pipeline.evaluate(X_valid, y_valid, stage="sweep_eval")
+
+        if auc > best_auc:
+            best_auc = auc
+            best = params
+
+    print(f"\nBest params: {best} with valid_auc={best_auc:.6f}")
+    return best, best_auc
 
 
 if __name__ == "__main__":
@@ -212,16 +277,21 @@ if __name__ == "__main__":
     parser.add_argument("--score", default="train_scored.csv", help="Output scored CSV path")
     parser.add_argument("--test-size", type=float, default=0.2, help="Validation split size")
     parser.add_argument("--model-type", choices=["xgboost", "tensorflow"], default="xgboost", help="Model engine")
+    parser.add_argument("--random-state", type=int, default=42, help="Random seed")
     parser.add_argument("--epochs", type=int, default=20, help="Epochs for tensorflow")
     parser.add_argument("--batch-size", type=int, default=32, help="Batch size for tensorflow")
+    parser.add_argument("--sweep", action="store_true", help="Run XGBoost hyperparameter sweep")
     args = parser.parse_args()
 
-    run_pipeline(
-        csv_path=args.data,
-        model_path=args.model,
-        scored_path=args.score,
-        model_type=args.model_type,
-        test_size=args.test_size,
-        epochs=args.epochs,
-        batch_size=args.batch_size,
-    )
+    if args.sweep:
+        sweep_xgboost(csv_path=args.data, scored_path=args.score, test_size=args.test_size, random_state=args.random_state)
+    else:
+        run_pipeline(
+            csv_path=args.data,
+            model_path=args.model,
+            scored_path=args.score,
+            model_type=args.model_type,
+            test_size=args.test_size,
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+        )
